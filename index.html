@@ -126,6 +126,30 @@
       border-color: #059669;
       box-shadow: 0 0 0 2px rgba(5, 150, 105, 0.25);
     }
+
+    /* Overlay Scroll Lock & Prevent Scroll Chaining */
+    html.overlay-scroll-locked,
+    body.overlay-scroll-locked {
+      overflow: hidden !important;
+      overscroll-behavior: none !important;
+    }
+    body.overlay-scroll-locked {
+      position: fixed !important;
+      left: 0;
+      right: 0;
+      width: 100%;
+    }
+    #sidebar-overlay,
+    #modal-overlay {
+      overscroll-behavior: none;
+    }
+    #sidebar-drawer,
+    #modal-card,
+    #sidebar-drawer .overflow-y-auto,
+    #modal-card .overflow-y-auto {
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+    }
   </style>
 </head>
 <body class="min-h-screen flex justify-center">
@@ -259,16 +283,16 @@
   </div>
 
   <!-- Sidebar Drawer Overlay -->
-  <div id="sidebar-overlay" class="hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex justify-center">
+  <div id="sidebar-overlay" class="hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex justify-center overflow-hidden cursor-pointer">
     <div class="w-full max-w-[480px] h-full flex">
-      <aside id="sidebar-drawer" class="w-[84%] max-w-[330px] bg-white h-full shadow-2xl flex flex-col overflow-y-auto anim-slide-right"></aside>
+      <aside id="sidebar-drawer" class="w-[84%] max-w-[330px] bg-white h-full shadow-2xl flex flex-col overflow-y-auto cursor-default anim-slide-right"></aside>
       <div id="sidebar-backdrop" class="flex-1 h-full cursor-pointer"></div>
     </div>
   </div>
 
   <!-- Modal Overlay -->
-  <div id="modal-overlay" class="hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-    <div id="modal-card" class="w-full max-w-[480px] bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[92vh] flex flex-col overflow-hidden anim-slide-up"></div>
+  <div id="modal-overlay" class="hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-hidden cursor-pointer">
+    <div id="modal-card" class="w-full max-w-[480px] bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[92vh] flex flex-col overflow-hidden cursor-default anim-slide-up"></div>
   </div>
 
   <!-- Toast Notification -->
@@ -1415,12 +1439,42 @@
       toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
     }
 
+    let isOverlayScrollLocked = false;
+    let savedScrollY = 0;
+
+    function isAnyOverlayOpen() {
+      const sb = document.getElementById('sidebar-overlay');
+      const md = document.getElementById('modal-overlay');
+      return (sb && !sb.classList.contains('hidden')) || (md && !md.classList.contains('hidden'));
+    }
+
+    function syncOverlayScrollLock() {
+      const shouldLock = isAnyOverlayOpen();
+      if (shouldLock && !isOverlayScrollLocked) {
+        savedScrollY = window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
+        const scrollbarW = Math.max(0, window.innerWidth - document.documentElement.clientWidth);
+        isOverlayScrollLocked = true;
+        document.documentElement.classList.add('overlay-scroll-locked');
+        document.body.classList.add('overlay-scroll-locked');
+        document.body.style.top = `-${savedScrollY}px`;
+        document.body.style.paddingRight = scrollbarW > 0 ? `${scrollbarW}px` : '';
+      } else if (!shouldLock && isOverlayScrollLocked) {
+        isOverlayScrollLocked = false;
+        document.documentElement.classList.remove('overlay-scroll-locked');
+        document.body.classList.remove('overlay-scroll-locked');
+        document.body.style.top = '';
+        document.body.style.paddingRight = '';
+        window.scrollTo({ top: savedScrollY, left: 0, behavior: 'auto' });
+      }
+    }
+
     function openModal(html) {
       const overlay = document.getElementById('modal-overlay');
       const card = document.getElementById('modal-card');
       if (!overlay || !card) return;
       card.innerHTML = html;
       overlay.classList.remove('hidden');
+      syncOverlayScrollLock();
       safeIcons();
     }
 
@@ -1429,6 +1483,7 @@
       const card = document.getElementById('modal-card');
       if (overlay) overlay.classList.add('hidden');
       if (card) card.innerHTML = '';
+      syncOverlayScrollLock();
     }
 
     function switchTab(tabId) {
@@ -1605,7 +1660,7 @@
     }
 
     function renderBerandaWidget(widgetId, ctx) {
-      const { cycle, period, ps, hs, dailyPct, isOver, recentTxs, kebPct, keiPct, savPct, primaryGoal, pg } = ctx;
+      const { cycle, period, ps, hs, dailyPct, dailyBarPct, isOver, recentTxs, kebPct, keiPct, savPct, primaryGoal, pg } = ctx;
 
       if (widgetId === 'daily_allowance') {
         return `
@@ -1634,7 +1689,7 @@
               <span>${dailyPct}% • Ketuk ubah gajian</span>
             </div>
             <div class="w-full h-2 rounded-full bg-white/15 overflow-hidden">
-              <div class="h-full rounded-full ${isOver ? 'bg-rose-500' : 'bg-emerald-400'}" style="width:${dailyPct}%"></div>
+              <div class="h-full rounded-full ${isOver ? 'bg-rose-500' : 'bg-emerald-400'}" style="width:${dailyBarPct}%"></div>
             </div>
           </div>
         </section>`;
@@ -1800,9 +1855,10 @@
       const period = getActiveBudgetPeriod();
       const ps = computePeriodStats(period);
       const hs = computeHealthScore();
-      const dailyBase = cycle.dailyAllowance + cycle.todayExpense;
-      const dailyPct = dailyBase > 0 ? Math.min(100, Math.round((cycle.todayExpense / dailyBase) * 100)) : 0;
-      const isOver = dailyBase > 0 && cycle.todayExpense > dailyBase;
+      const dailyBase = Math.max(0, Math.floor((cycle.saldoOperasional + cycle.todayExpense) / Math.max(1, cycle.remainingDays)));
+      const dailyPct = dailyBase > 0 ? Math.round((cycle.todayExpense / dailyBase) * 100) : (cycle.todayExpense > 0 ? 100 : 0);
+      const dailyBarPct = Math.min(100, dailyPct);
+      const isOver = dailyBase > 0 ? cycle.todayExpense > dailyBase : cycle.todayExpense > 0;
       const recentTxs = [...state.transactions].sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id)).slice(0, 6);
 
       const kebPct = ps.kebLimit > 0 ? Math.min(100, Math.round((ps.kebSpent / ps.kebLimit) * 100)) : 0;
@@ -1811,7 +1867,7 @@
 
       const primaryGoal = state.goals[0];
       const pg = primaryGoal ? computeGoalProgress(primaryGoal) : null;
-      const ctx = { cycle, period, ps, hs, dailyPct, isOver, recentTxs, kebPct, keiPct, savPct, primaryGoal, pg };
+      const ctx = { cycle, period, ps, hs, dailyPct, dailyBarPct, isOver, recentTxs, kebPct, keiPct, savPct, primaryGoal, pg };
 
       const layout = normalizeHomeLayout(state.homeLayout);
       const widgetsHtml = layout
@@ -2396,6 +2452,7 @@
           </div>
         </div>`;
       overlay.classList.remove('hidden');
+      syncOverlayScrollLock();
       safeIcons();
       document.getElementById('btn-close-sidebar')?.addEventListener('click', closeSidebar);
       document.getElementById('btn-sb-bulk')?.addEventListener('click', () => { closeSidebar(); openBulkEntryModal('expense'); });
@@ -2405,7 +2462,10 @@
       document.getElementById('btn-sb-backup')?.addEventListener('click', () => { closeSidebar(); openBackupModal(); });
       document.getElementById('btn-sb-logout')?.addEventListener('click', () => { closeSidebar(); openLogoutConfirmModal(); });
     }
-    function closeSidebar() { document.getElementById('sidebar-overlay').classList.add('hidden'); }
+    function closeSidebar() {
+      document.getElementById('sidebar-overlay').classList.add('hidden');
+      syncOverlayScrollLock();
+    }
 
     // =========================================================================
     // N. ENTRY / EDIT TRANSACTION MODAL (IN-PLACE DOM — ZERO SCROLL JUMP!)
@@ -4313,7 +4373,84 @@
     });
 
     document.getElementById('btn-open-sidebar').addEventListener('click', openSidebar);
-    document.getElementById('sidebar-backdrop').addEventListener('click', closeSidebar);
+    const sidebarOverlayEl = document.getElementById('sidebar-overlay');
+    const modalOverlayEl = document.getElementById('modal-overlay');
+
+    let overlayLastTouchY = 0;
+    function attachOverlayScrollGuard(overlayEl, panelSelector) {
+      if (!overlayEl) return;
+      overlayEl.addEventListener('touchstart', (e) => {
+        if (e.touches && e.touches.length === 1) overlayLastTouchY = e.touches[0].clientY;
+      }, { passive: true });
+      overlayEl.addEventListener('touchmove', (e) => {
+        if (!e.touches || e.touches.length !== 1) return;
+        if (e.target.closest('.layout-drag-handle, input[type="range"]')) return;
+        const currY = e.touches[0].clientY;
+        const deltaY = currY - overlayLastTouchY;
+        overlayLastTouchY = currY;
+        if (deltaY === 0) return;
+        const panel = e.target.closest(panelSelector);
+        if (!panel) {
+          e.preventDefault();
+          return;
+        }
+        let node = e.target;
+        let canScroll = false;
+        while (node && node !== overlayEl) {
+          if (node.scrollHeight > node.clientHeight + 1) {
+            const ovY = window.getComputedStyle(node).overflowY;
+            if (ovY === 'auto' || ovY === 'scroll') {
+              const atTop = node.scrollTop <= 0;
+              const atBottom = node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
+              if ((deltaY > 0 && !atTop) || (deltaY < 0 && !atBottom)) {
+                canScroll = true;
+                break;
+              }
+            }
+          }
+          if (node === panel) break;
+          node = node.parentElement;
+        }
+        if (!canScroll) e.preventDefault();
+      }, { passive: false });
+    }
+    attachOverlayScrollGuard(sidebarOverlayEl, '#sidebar-drawer');
+    attachOverlayScrollGuard(modalOverlayEl, '#modal-card');
+
+    let sidebarPointerDownOnBackdrop = false;
+    sidebarOverlayEl?.addEventListener('pointerdown', (e) => {
+      sidebarPointerDownOnBackdrop = !e.target.closest('#sidebar-drawer');
+    });
+    sidebarOverlayEl?.addEventListener('click', (e) => {
+      if (sidebarPointerDownOnBackdrop && !e.target.closest('#sidebar-drawer')) {
+        closeSidebar();
+      }
+      sidebarPointerDownOnBackdrop = false;
+    });
+
+    let modalPointerDownOnBackdrop = false;
+    modalOverlayEl?.addEventListener('pointerdown', (e) => {
+      modalPointerDownOnBackdrop = (e.target === modalOverlayEl);
+    });
+    modalOverlayEl?.addEventListener('click', (e) => {
+      if (modalPointerDownOnBackdrop && e.target === modalOverlayEl) {
+        closeModal();
+      }
+      modalPointerDownOnBackdrop = false;
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (modalOverlayEl && !modalOverlayEl.classList.contains('hidden')) {
+        e.preventDefault();
+        closeModal();
+        return;
+      }
+      if (sidebarOverlayEl && !sidebarOverlayEl.classList.contains('hidden')) {
+        e.preventDefault();
+        closeSidebar();
+      }
+    });
     document.getElementById('fab-add-tx').addEventListener('click', () => openEntryModal('expense'));
     document.getElementById('btn-quick-search').addEventListener('click', () => switchTab('transaksi'));
     document.getElementById('btn-toggle-privacy').addEventListener('click', () => { state.privacyMode = !state.privacyMode; persistState(false); render(); });
