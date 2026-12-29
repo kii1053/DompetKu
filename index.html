@@ -1468,30 +1468,380 @@
       }
     }
 
-    function openModal(html) {
+    // ---- MOBILE BACK BUTTON / HISTORY API MANAGER ----
+    const BOTTOM_NAV_TABS = new Set(['beranda', 'kategori', 'analitik', 'anggaran']);
+    const navHistory = {
+      initialized: false,
+      exitGuardArmed: false,
+      depth: 0,
+      modalDepth: 0,
+      modalSubStack: [],
+      sidebarHandoff: false,
+      lastBackExitTs: 0,
+      popInFlight: false,
+      popTimer: null,
+      pendingAction: null
+    };
+
+    function isAppShellActive() {
+      const shell = document.getElementById('app-shell');
+      return !!shell && !shell.classList.contains('hidden');
+    }
+    function isSidebarOpen() {
+      const el = document.getElementById('sidebar-overlay');
+      return !!el && !el.classList.contains('hidden');
+    }
+    function isModalOpen() {
+      const el = document.getElementById('modal-overlay');
+      return !!el && !el.classList.contains('hidden');
+    }
+
+    function makeNavState(overrides = {}) {
+      return {
+        dk: true,
+        role: 'app',
+        depth: navHistory.depth,
+        tab: ui.activeTab || 'beranda',
+        budgetSubTab: ui.budgetSubTab || 'active',
+        overlay: null,
+        modalDepth: 0,
+        ...overrides
+      };
+    }
+
+    function safeHistoryReplace(st) {
+      try { window.history.replaceState(st, ''); } catch (e) { console.warn('replaceState warning:', e); }
+    }
+    function safeHistoryPush(st) {
+      try { window.history.pushState(st, ''); } catch (e) { console.warn('pushState warning:', e); }
+    }
+
+    function flushPendingHistoryAction() {
+      const act = navHistory.pendingAction;
+      navHistory.pendingAction = null;
+      if (!act) return;
+      navHistory.depth = act.state.depth;
+      if (act.type === 'push') safeHistoryPush(act.state);
+      else safeHistoryReplace(act.state);
+    }
+
+    function safeHistoryGo(delta) {
+      if (!delta) return;
+      navHistory.popInFlight = true;
+      clearTimeout(navHistory.popTimer);
+      navHistory.popTimer = setTimeout(() => {
+        navHistory.popInFlight = false;
+        flushPendingHistoryAction();
+      }, 150);
+      try {
+        window.history.go(delta);
+      } catch (e) {
+        navHistory.popInFlight = false;
+        clearTimeout(navHistory.popTimer);
+        console.warn('history.go warning:', e);
+      }
+    }
+
+    function queueOrApplyHistory(type, st) {
+      if (navHistory.popInFlight) {
+        navHistory.pendingAction = { type, state: st };
+        return;
+      }
+      navHistory.depth = st.depth;
+      if (type === 'push') safeHistoryPush(st);
+      else safeHistoryReplace(st);
+    }
+
+    function initHistoryBase() {
+      if (navHistory.initialized) return;
+      navHistory.initialized = true;
+      navHistory.depth = 0;
+      navHistory.modalDepth = 0;
+      navHistory.modalSubStack = [];
+      navHistory.sidebarHandoff = false;
+      safeHistoryReplace(makeNavState({ depth: 0, overlay: null, modalDepth: 0 }));
+    }
+
+    function resetHistoryState() {
+      navHistory.initialized = false;
+      navHistory.exitGuardArmed = false;
+      navHistory.depth = 0;
+      navHistory.modalDepth = 0;
+      navHistory.modalSubStack = [];
+      navHistory.sidebarHandoff = false;
+      navHistory.lastBackExitTs = 0;
+      navHistory.popInFlight = false;
+      navHistory.pendingAction = null;
+      clearTimeout(navHistory.popTimer);
+    }
+
+    function ensureExitGuard() {
+      if (!isAppShellActive() || navHistory.exitGuardArmed || navHistory.depth > 0) return;
+      navHistory.exitGuardArmed = true;
+      safeHistoryReplace({ dk: true, role: 'exit_guard', depth: -1 });
+      safeHistoryPush(makeNavState({ depth: 0, overlay: null, modalDepth: 0 }));
+    }
+
+    function openModal(html, opts = {}) {
       const overlay = document.getElementById('modal-overlay');
       const card = document.getElementById('modal-card');
       if (!overlay || !card) return;
+
+      const fromHistory = !!opts.fromHistory;
+      const isSubModal = !!opts.isSubModal;
+      const onBack = typeof opts.onBack === 'function' ? opts.onBack : null;
+      const wasModalOpen = isModalOpen();
+      const fromSidebar = isSidebarOpen() || navHistory.sidebarHandoff;
+
       card.innerHTML = html;
       overlay.classList.remove('hidden');
       syncOverlayScrollLock();
       safeIcons();
+
+      if (fromHistory || !isAppShellActive()) return;
+      ensureExitGuard();
+
+      if (!wasModalOpen) {
+        navHistory.lastBackExitTs = 0;
+        navHistory.modalSubStack = [];
+        navHistory.modalDepth = 1;
+        if (fromSidebar) {
+          navHistory.sidebarHandoff = false;
+          if (isSidebarOpen()) closeSidebar({ skipHistory: true });
+          queueOrApplyHistory('replace', makeNavState({
+            depth: navHistory.depth,
+            overlay: 'modal',
+            modalDepth: 1
+          }));
+        } else {
+          queueOrApplyHistory('push', makeNavState({
+            depth: navHistory.depth + 1,
+            overlay: 'modal',
+            modalDepth: 1
+          }));
+        }
+      } else if (isSubModal) {
+        navHistory.modalSubStack.push(onBack);
+        navHistory.modalDepth += 1;
+        queueOrApplyHistory('push', makeNavState({
+          depth: navHistory.depth + 1,
+          overlay: 'modal',
+          modalDepth: navHistory.modalDepth
+        }));
+      }
     }
 
-    function closeModal() {
+    function closeModal(opts = {}) {
       const overlay = document.getElementById('modal-overlay');
       const card = document.getElementById('modal-card');
+      const wasOpen = isModalOpen();
       if (overlay) overlay.classList.add('hidden');
       if (card) card.innerHTML = '';
       syncOverlayScrollLock();
+
+      const steps = navHistory.modalDepth;
+      navHistory.modalDepth = 0;
+      navHistory.modalSubStack = [];
+
+      if (!opts.fromHistory && !opts.skipHistory && wasOpen && steps > 0 && isAppShellActive()) {
+        const actualSteps = Math.min(steps, navHistory.depth);
+        if (actualSteps > 0) {
+          navHistory.depth = Math.max(0, navHistory.depth - actualSteps);
+          safeHistoryGo(-actualSteps);
+        }
+      }
     }
 
-    function switchTab(tabId) {
-      closeSidebar();
-      ui.activeTab = tabId || 'beranda';
+    function stepBackModal(fallbackFn) {
+      if (navHistory.modalDepth > 1 && navHistory.depth > 0 && isAppShellActive()) {
+        navHistory.modalDepth -= 1;
+        navHistory.depth = Math.max(0, navHistory.depth - 1);
+        safeHistoryGo(-1);
+      } else if (typeof fallbackFn === 'function') {
+        fallbackFn();
+      } else {
+        closeModal();
+      }
+    }
+
+    function switchTab(tabId, opts = {}) {
+      const nextTab = tabId || 'beranda';
+      const prevTab = ui.activeTab || 'beranda';
+      const fromHistory = !!opts.fromHistory;
+      const fromBottomNav = !!opts.fromBottomNav;
+      const wasSidebar = isSidebarOpen();
+
+      if (wasSidebar) closeSidebar({ skipHistory: true });
+      ui.activeTab = nextTab;
       render();
       window.scrollTo({ top: 0, behavior: 'auto' });
+
+      if (fromHistory || !isAppShellActive()) return;
+      ensureExitGuard();
+      navHistory.lastBackExitTs = 0;
+
+      if (nextTab === prevTab) {
+        if (wasSidebar && navHistory.depth > 0) {
+          navHistory.depth = Math.max(0, navHistory.depth - 1);
+          safeHistoryGo(-1);
+        }
+        return;
+      }
+
+      if (nextTab === 'beranda') {
+        if (navHistory.depth > 0) {
+          const steps = navHistory.depth;
+          navHistory.depth = 0;
+          safeHistoryGo(-steps);
+        } else {
+          queueOrApplyHistory('replace', makeNavState({ depth: 0, tab: 'beranda', overlay: null, modalDepth: 0 }));
+        }
+        return;
+      }
+
+      if (wasSidebar) {
+        queueOrApplyHistory('replace', makeNavState({ depth: navHistory.depth, tab: nextTab, overlay: null, modalDepth: 0 }));
+        return;
+      }
+
+      if (fromBottomNav && BOTTOM_NAV_TABS.has(prevTab) && prevTab !== 'beranda' && BOTTOM_NAV_TABS.has(nextTab) && navHistory.depth === 1) {
+        queueOrApplyHistory('replace', makeNavState({ depth: 1, tab: nextTab, overlay: null, modalDepth: 0 }));
+        return;
+      }
+
+      queueOrApplyHistory('push', makeNavState({ depth: navHistory.depth + 1, tab: nextTab, overlay: null, modalDepth: 0 }));
     }
+
+    function switchBudgetSubTab(subTab) {
+      const nextSub = subTab === 'history' ? 'history' : 'active';
+      if (ui.budgetSubTab === nextSub) return;
+      ui.budgetSubTab = nextSub;
+      render();
+      if (!isAppShellActive()) return;
+      ensureExitGuard();
+      navHistory.lastBackExitTs = 0;
+
+      if (nextSub === 'history') {
+        queueOrApplyHistory('push', makeNavState({
+          depth: navHistory.depth + 1,
+          tab: 'anggaran',
+          budgetSubTab: 'history',
+          overlay: null,
+          modalDepth: 0
+        }));
+      } else {
+        const curr = window.history.state;
+        if (curr && curr.dk && curr.tab === 'anggaran' && curr.budgetSubTab === 'history' && navHistory.depth > 0) {
+          navHistory.depth = Math.max(0, navHistory.depth - 1);
+          safeHistoryGo(-1);
+        } else {
+          queueOrApplyHistory('replace', makeNavState({
+            depth: navHistory.depth,
+            tab: 'anggaran',
+            budgetSubTab: 'active',
+            overlay: null,
+            modalDepth: 0
+          }));
+        }
+      }
+    }
+
+    document.getElementById('app-shell')?.addEventListener('click', () => {
+      if (isAppShellActive() && !navHistory.exitGuardArmed && navHistory.depth === 0) {
+        ensureExitGuard();
+      }
+    }, true);
+
+    window.addEventListener('popstate', (e) => {
+      const wasPopInFlight = navHistory.popInFlight;
+      navHistory.popInFlight = false;
+      clearTimeout(navHistory.popTimer);
+
+      if (navHistory.pendingAction) {
+        flushPendingHistoryAction();
+        return;
+      }
+      if (!isAppShellActive()) return;
+
+      const st = e.state;
+      const modalWasOpen = isModalOpen();
+      const sidebarWasOpen = isSidebarOpen();
+
+      // Double-back to exit di Beranda
+      if (st && st.dk && st.role === 'exit_guard') {
+        if (modalWasOpen) closeModal({ fromHistory: true });
+        if (sidebarWasOpen) closeSidebar({ fromHistory: true });
+        navHistory.depth = 0;
+        if (!wasPopInFlight) {
+          const now = Date.now();
+          if (now - navHistory.lastBackExitTs < 2000) {
+            navHistory.lastBackExitTs = 0;
+            try { window.history.back(); } catch {}
+            return;
+          }
+          navHistory.lastBackExitTs = now;
+          showToast('Tekan sekali lagi untuk keluar', 'info');
+          safeHistoryPush(makeNavState({ depth: 0, overlay: null, modalDepth: 0 }));
+        }
+        return;
+      }
+
+      if (!st || !st.dk) {
+        if (modalWasOpen) { closeModal({ fromHistory: true }); return; }
+        if (sidebarWasOpen) { closeSidebar({ fromHistory: true }); return; }
+        if (ui.activeTab !== 'beranda') switchTab('beranda', { fromHistory: true });
+        return;
+      }
+
+      navHistory.depth = Math.max(0, Number(st.depth) || 0);
+      navHistory.lastBackExitTs = 0;
+
+      // Kembali dari sub-modal ke modal induk
+      if (st.overlay === 'modal') {
+        if (sidebarWasOpen) closeSidebar({ fromHistory: true });
+        navHistory.modalDepth = Math.max(1, Number(st.modalDepth) || 1);
+        let cb = null;
+        while (navHistory.modalSubStack.length >= navHistory.modalDepth && navHistory.modalSubStack.length > 0) {
+          cb = navHistory.modalSubStack.pop();
+        }
+        if (typeof cb === 'function') cb();
+        return;
+      }
+
+      if (st.overlay === 'sidebar') {
+        if (modalWasOpen) closeModal({ fromHistory: true });
+        if (!sidebarWasOpen) openSidebar({ fromHistory: true });
+        return;
+      }
+
+      if (modalWasOpen || sidebarWasOpen) {
+        if (modalWasOpen) closeModal({ fromHistory: true });
+        if (sidebarWasOpen) closeSidebar({ fromHistory: true });
+        if (st.tab === 'anggaran' && ui.activeTab === 'anggaran' && st.budgetSubTab !== ui.budgetSubTab) {
+          safeHistoryReplace(makeNavState({ depth: st.depth, tab: 'anggaran', budgetSubTab: ui.budgetSubTab, overlay: null, modalDepth: 0 }));
+        }
+        return;
+      }
+
+      if (wasPopInFlight) {
+        if (st.tab === 'anggaran' && ui.activeTab === 'anggaran' && st.budgetSubTab !== ui.budgetSubTab) {
+          safeHistoryReplace(makeNavState({ depth: st.depth, tab: 'anggaran', budgetSubTab: ui.budgetSubTab, overlay: null, modalDepth: 0 }));
+        }
+        return;
+      }
+
+      const targetTab = st.tab || 'beranda';
+      const targetSubTab = st.budgetSubTab || 'active';
+      if (targetTab !== ui.activeTab) {
+        ui.activeTab = targetTab;
+        if (targetTab === 'anggaran') ui.budgetSubTab = targetSubTab;
+        render();
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      } else if (targetTab === 'anggaran' && targetSubTab !== ui.budgetSubTab) {
+        ui.budgetSubTab = targetSubTab;
+        render();
+      }
+    });
 
     function render() {
       // Destroy previous Chart.js instances before rebuilding the DOM
@@ -2413,7 +2763,8 @@
     // =========================================================================
     // M. SIDEBAR DRAWER
     // =========================================================================
-    function openSidebar() {
+    function openSidebar(opts = {}) {
+      const wasSidebarOpen = isSidebarOpen();
       const overlay = document.getElementById('sidebar-overlay');
       const drawer = document.getElementById('sidebar-drawer');
       const menu = [
@@ -2454,17 +2805,40 @@
       overlay.classList.remove('hidden');
       syncOverlayScrollLock();
       safeIcons();
-      document.getElementById('btn-close-sidebar')?.addEventListener('click', closeSidebar);
-      document.getElementById('btn-sb-bulk')?.addEventListener('click', () => { closeSidebar(); openBulkEntryModal('expense'); });
-      document.getElementById('btn-sb-bills')?.addEventListener('click', () => { closeSidebar(); openBillsManagerModal(); });
-      document.getElementById('btn-sb-layout')?.addEventListener('click', () => { closeSidebar(); openHomeLayoutModal(); });
-      document.getElementById('btn-sb-cycle')?.addEventListener('click', () => { closeSidebar(); openCycleSettingsModal(); });
-      document.getElementById('btn-sb-backup')?.addEventListener('click', () => { closeSidebar(); openBackupModal(); });
-      document.getElementById('btn-sb-logout')?.addEventListener('click', () => { closeSidebar(); openLogoutConfirmModal(); });
+
+      if (!opts.fromHistory && isAppShellActive()) {
+        ensureExitGuard();
+        navHistory.lastBackExitTs = 0;
+        if (!wasSidebarOpen) {
+          queueOrApplyHistory('push', makeNavState({
+            depth: navHistory.depth + 1,
+            overlay: 'sidebar',
+            modalDepth: 0
+          }));
+        }
+      }
+
+      document.getElementById('btn-close-sidebar')?.addEventListener('click', () => closeSidebar());
+      document.getElementById('btn-sb-bulk')?.addEventListener('click', () => { closeSidebar({ handoffToModal: true }); openBulkEntryModal('expense'); });
+      document.getElementById('btn-sb-bills')?.addEventListener('click', () => { closeSidebar({ handoffToModal: true }); openBillsManagerModal(); });
+      document.getElementById('btn-sb-layout')?.addEventListener('click', () => { closeSidebar({ handoffToModal: true }); openHomeLayoutModal(); });
+      document.getElementById('btn-sb-cycle')?.addEventListener('click', () => { closeSidebar({ handoffToModal: true }); openCycleSettingsModal(); });
+      document.getElementById('btn-sb-backup')?.addEventListener('click', () => { closeSidebar({ handoffToModal: true }); openBackupModal(); });
+      document.getElementById('btn-sb-logout')?.addEventListener('click', () => { closeSidebar({ handoffToModal: true }); openLogoutConfirmModal(); });
     }
-    function closeSidebar() {
+    function closeSidebar(opts = {}) {
+      const wasOpen = isSidebarOpen();
       document.getElementById('sidebar-overlay').classList.add('hidden');
       syncOverlayScrollLock();
+
+      if (opts.handoffToModal) {
+        navHistory.sidebarHandoff = true;
+        return;
+      }
+      if (!opts.fromHistory && !opts.skipHistory && wasOpen && navHistory.depth > 0 && isAppShellActive()) {
+        navHistory.depth = Math.max(0, navHistory.depth - 1);
+        safeHistoryGo(-1);
+      }
     }
 
     // =========================================================================
@@ -2540,7 +2914,7 @@
       box.classList.toggle('hidden', !isWithdraw);
     }
 
-    function renderEntryModal() {
+    function renderEntryModal(opts = {}) {
       const isEdit = !!entryForm.editingId;
       const isExp = entryForm.type === 'expense', isInc = entryForm.type === 'income', isTrf = entryForm.type === 'transfer';
       const cats = state.categories.filter(c => c.type === entryForm.type);
@@ -2731,7 +3105,7 @@
               <button type="button" id="btn-save-entry" class="py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-md shadow-emerald-600/20 transition">${isEdit ? 'Simpan Perubahan' : 'Simpan Catatan'}</button>
             </div>
           </div>
-        </div>`);
+        </div>`, opts);
 
       // Bind live in-place controls inside entry modal
       const amtInp = document.getElementById('entry-amount-inp');
@@ -2869,10 +3243,16 @@
           <h3 class="text-sm font-extrabold text-slate-900">Hapus Transaksi Ini?</h3>
           <p class="text-xs text-slate-500">Saldo rekening & progres Goal terkait akan otomatis dihitung ulang.</p>
           <div class="grid grid-cols-2 gap-2 pt-2">
-            <button type="button" data-close-modal class="py-2.5 rounded-xl bg-slate-100 text-xs font-bold">Batal</button>
+            <button type="button" id="btn-cancel-del-tx" class="py-2.5 rounded-xl bg-slate-100 text-xs font-bold">Batal</button>
             <button type="button" id="btn-yes-del-tx" class="py-2.5 rounded-xl bg-rose-600 text-white text-xs font-extrabold">Ya, Hapus</button>
           </div>
-        </div>`);
+        </div>`, {
+        isSubModal: true,
+        onBack: () => renderEntryModal({ fromHistory: true })
+      });
+      document.getElementById('btn-cancel-del-tx')?.addEventListener('click', () => {
+        stepBackModal(() => renderEntryModal({ fromHistory: true }));
+      });
       document.getElementById('btn-yes-del-tx')?.addEventListener('click', () => {
         state.transactions = state.transactions.filter(t => t.id !== txId);
         closeModal(); persistState(true); render(); showToast('Transaksi dihapus');
@@ -3226,7 +3606,8 @@
           </div>
         </div>`);
       document.getElementById('btn-yes-logout')?.addEventListener('click', async () => {
-        closeModal();
+        closeModal({ skipHistory: true });
+        resetHistoryState();
         stopFirestoreListener();
         if (isLocalMode) {
           isLocalMode = false;
@@ -3243,7 +3624,7 @@
     // =========================================================================
     let billsReturnToManager = false;
 
-    function openBillsManagerModal() {
+    function openBillsManagerModal(opts = {}) {
       billsReturnToManager = false;
       const bs = getSortedBillsSummary();
       openModal(`
@@ -3305,7 +3686,7 @@
             <button type="button" data-close-modal class="py-2.5 rounded-xl bg-slate-100 text-xs font-bold text-slate-700">Tutup</button>
             <button type="button" id="btn-mgr-add-bill" class="py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold">+ Tambah Tagihan</button>
           </div>
-        </div>`);
+        </div>`, opts);
 
       document.getElementById('btn-mgr-add-bill')?.addEventListener('click', () => openBillEditModal(null, true));
       document.querySelectorAll('[data-mgr-edit-bill]').forEach(el => el.addEventListener('click', () => openBillEditModal(el.dataset.mgrEditBill, true)));
@@ -3369,9 +3750,15 @@
             <button type="button" id="btn-bill-cancel" class="py-2.5 rounded-xl bg-slate-100 text-xs font-bold text-slate-700">Batal</button>
             <button type="button" id="btn-bill-save" class="py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold">Simpan</button>
           </div>
-        </div>`);
+        </div>`, fromManager ? {
+        isSubModal: true,
+        onBack: () => openBillsManagerModal({ fromHistory: true })
+      } : {});
 
-      const goBack = () => { if (billsReturnToManager) openBillsManagerModal(); else closeModal(); };
+      const goBack = () => {
+        if (billsReturnToManager) stepBackModal(() => openBillsManagerModal({ fromHistory: true }));
+        else closeModal();
+      };
       document.getElementById('btn-bill-cancel-top')?.addEventListener('click', goBack);
       document.getElementById('btn-bill-cancel')?.addEventListener('click', goBack);
 
@@ -3412,7 +3799,14 @@
       const b = state.bills.find(x => x.id === billId);
       if (!b) return;
       const st = getBillCycleStatus(b);
-      const goBack = () => { if (billsReturnToManager) openBillsManagerModal(); else closeModal(); };
+      const subModalOpts = fromManager ? {
+        isSubModal: true,
+        onBack: () => openBillsManagerModal({ fromHistory: true })
+      } : {};
+      const goBack = () => {
+        if (billsReturnToManager) stepBackModal(() => openBillsManagerModal({ fromHistory: true }));
+        else closeModal();
+      };
 
       if (st.isPaid) {
         openModal(`
@@ -3424,7 +3818,7 @@
               <button type="button" id="btn-unpay-cancel" class="py-2.5 rounded-xl bg-slate-100 text-xs font-bold">Tutup</button>
               <button type="button" id="btn-unpay-confirm" class="py-2.5 rounded-xl bg-amber-500 text-white text-xs font-extrabold">Batalkan Lunas</button>
             </div>
-          </div>`);
+          </div>`, subModalOpts);
         document.getElementById('btn-unpay-cancel')?.addEventListener('click', goBack);
         document.getElementById('btn-unpay-confirm')?.addEventListener('click', () => {
           b.paidMonths = (b.paidMonths || []).filter(m => m !== st.ym);
@@ -3487,7 +3881,7 @@
             <button type="button" id="btn-pay-cancel" class="py-2.5 rounded-xl bg-slate-100 text-xs font-bold text-slate-700">Batal</button>
             <button type="button" id="btn-pay-submit" class="py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold">Tandai Lunas</button>
           </div>
-        </div>`);
+        </div>`, subModalOpts);
 
       document.getElementById('btn-pay-cancel-top')?.addEventListener('click', goBack);
       document.getElementById('btn-pay-cancel')?.addEventListener('click', goBack);
@@ -4173,10 +4567,13 @@
       if (openGoal) { openGoalDetailModal(openGoal.dataset.openGoal); return; }
 
       const navBtn = t.closest('[data-nav],[data-goto]');
-      if (navBtn) { switchTab(navBtn.dataset.nav || navBtn.dataset.goto); return; }
+      if (navBtn) {
+        switchTab(navBtn.dataset.nav || navBtn.dataset.goto, { fromBottomNav: !!navBtn.dataset.nav });
+        return;
+      }
 
       const bgtTab = t.closest('[data-bgt-subtab]');
-      if (bgtTab) { ui.budgetSubTab = bgtTab.dataset.bgtSubtab; render(); return; }
+      if (bgtTab) { switchBudgetSubTab(bgtTab.dataset.bgtSubtab); return; }
 
       const dupP = t.closest('[data-dup-period]');
       if (dupP) { openPeriodModal('duplicate', dupP.dataset.dupPeriod); return; }
@@ -4477,6 +4874,7 @@
       if (!loadLocalCache()) state = createFreshState();
       document.getElementById('login-screen').classList.add('hidden');
       document.getElementById('app-shell').classList.remove('hidden');
+      initHistoryBase();
       setSyncBadge('offline', 'Mode Lokal');
       render();
     });
@@ -4525,8 +4923,10 @@
       if (user) {
         document.getElementById('login-screen').classList.add('hidden');
         document.getElementById('app-shell').classList.remove('hidden');
+        initHistoryBase();
         startFirestoreListener(user);
       } else if (!isLocalMode) {
+        resetHistoryState();
         stopFirestoreListener();
         currentUser = null;
         document.getElementById('app-shell').classList.add('hidden');
