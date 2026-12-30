@@ -345,7 +345,7 @@
 
     const CACHE_KEY = "dompetku_cache_v1";
     const CLIENT_ID = `cli_${Math.random().toString(36).slice(2, 10)}`;
-    const SCHEMA_VERSION = 4;
+    const SCHEMA_VERSION = 5;
 
     let currentUser = null;
     let isLocalMode = false;
@@ -755,6 +755,11 @@
       const categories = createDefaultCategories();
       const settings = createDefaultSettings();
       const tabAcc = accounts.find(a => a.isSavingsAccount) || accounts[0];
+      const bySort = (a, b) => (a.sortOrder ?? 1e9) - (b.sortOrder ?? 1e9);
+      accounts.sort(bySort);
+      categories.sort(bySort);
+      categories.forEach(c => c.subs && c.subs.sort(bySort));
+
       return {
         schemaVersion: SCHEMA_VERSION,
         privacyMode: false,
@@ -781,6 +786,8 @@
             icon: a.icon || 'wallet',
             color: a.color || '#059669',
             initialBalance: Number(a.initialBalance) || 0,
+            isActive: a.isActive !== false,
+            sortOrder: a.sortOrder,
             includeInDailyAllowance: typeof a.includeInDailyAllowance === 'boolean'
               ? a.includeInDailyAllowance
               : (typeof a.includeInDaily === 'boolean' ? a.includeInDaily : true),
@@ -818,6 +825,7 @@
               budget: Number(c.budget) || 0,
               expanded: typeof c.expanded === 'boolean' ? c.expanded : false,
               subs: Array.isArray(c.subs) ? c.subs.map(s => ({
+                ...s,
                 id: s.id || `sub_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
                 name: String(s.name || 'Subkategori'),
                 icon: s.icon || c.icon || 'circle'
@@ -1121,7 +1129,7 @@
     }
 
     function getSavingsAccount() {
-      return state.accounts.find(a => a.isSavingsAccount) || null;
+      return state.accounts.find(a => a.isSavingsAccount && isOn(a)) || null;
     }
 
     function getActiveBudgetPeriod() {
@@ -1177,12 +1185,12 @@
       const todayISO = toLocalISO(today);
 
       const saldoOperasional = state.accounts
-        .filter(a => a.includeInDailyAllowance)
+        .filter(a => a.includeInDailyAllowance && isOn(a))
         .reduce((s, a) => s + getAccountBalance(a.id), 0);
       const saldoTabungan = state.accounts
-        .filter(a => a.isSavingsAccount)
+        .filter(a => a.isSavingsAccount && isOn(a))
         .reduce((s, a) => s + getAccountBalance(a.id), 0);
-      const totalKekayaan = state.accounts.reduce((s, a) => s + getAccountBalance(a.id), 0);
+      const totalKekayaan = actAcc().reduce((s, a) => s + getAccountBalance(a.id), 0);
 
       const dailyAllowance = Math.max(0, Math.floor(saldoOperasional / remainingDays));
       const todayExpense = state.transactions
@@ -1275,13 +1283,13 @@
 
       const getLimit = (catId) => Number(period.limits?.[catId] ?? 0);
 
-      const kebSpent = txs.filter(t => t.type === 'expense' && kebCats.some(c => c.id === t.categoryId)).reduce((s, t) => s + Number(t.amount), 0);
+      const kebSpent = txs.filter(t => t.type === 'expense' && effPos(t) === 'kebutuhan').reduce((s, t) => s + Number(t.amount), 0);
       const kebLimit = kebCats.reduce((s, c) => s + getLimit(c.id), 0);
 
-      const keiSpent = txs.filter(t => t.type === 'expense' && keiCats.some(c => c.id === t.categoryId)).reduce((s, t) => s + Number(t.amount), 0);
+      const keiSpent = txs.filter(t => t.type === 'expense' && effPos(t) === 'keinginan').reduce((s, t) => s + Number(t.amount), 0);
       const keiLimit = keiCats.reduce((s, c) => s + getLimit(c.id), 0);
 
-      const excSpent = txs.filter(t => t.type === 'expense' && excCats.some(c => c.id === t.categoryId)).reduce((s, t) => s + Number(t.amount), 0);
+      const excSpent = txs.filter(t => t.type === 'expense' && effPos(t) === 'exclude').reduce((s, t) => s + Number(t.amount), 0);
 
       // Net goal-linked transfers during this period
       let savedNet = 0;
@@ -1357,7 +1365,7 @@
       return {
         catName: cat ? cat.name : 'Kategori',
         catColor: cat ? cat.color : '#64748b',
-        catPos: cat ? cat.pos : undefined,
+        catPos: cat ? (sub?.pos || cat.pos) : undefined,
         subName: sub ? sub.name : (cat ? cat.name : 'Transaksi'),
         subIcon: sub ? (sub.icon || cat.icon) : (cat ? cat.icon : 'circle')
       };
@@ -1406,7 +1414,7 @@
 
     // Build <optgroup> options for picking category + subcategory in one compact <select>
     function buildCategorySubOptionsHtml(type, selectedCatId, selectedSubId) {
-      const cats = state.categories.filter(c => c.type === type);
+      const cats = selCats(type, selectedCatId, selectedSubId);
       return cats.map(cat => {
         const subs = Array.isArray(cat.subs) && cat.subs.length > 0 ? cat.subs : [{ id: '', name: cat.name }];
         return `<optgroup label="${escapeHtml(cat.name)}">${subs.map(sub => {
@@ -1416,6 +1424,182 @@
         }).join('')}</optgroup>`;
       }).join('');
     }
+
+    // ===== KELOLA: POS, PINDAH, GABUNG, URUTAN, ARSIP =====
+    function isOn(x) { return !!x && x.isActive !== false; }
+    function actAcc(keep) { return state.accounts.filter(a => isOn(a) || a.id === keep); }
+    function selCats(type, keepC, keepS) {
+      return state.categories.filter(c => c.type === type).flatMap(c => {
+        const all = c.subs || [];
+        const subs = all.filter(s => (isOn(c) && isOn(s)) || (c.id === keepC && s.id === keepS));
+        return subs.length || (!all.length && (isOn(c) || c.id === keepC)) ? [{ ...c, subs }] : [];
+      });
+    }
+    function findSub(id) {
+      for (const c of state.categories) { const s = c.subs?.find(x => x.id === id); if (s) return [c, s]; }
+      return [];
+    }
+    function effPos(t) {
+      const c = state.categories.find(x => x.id === t.categoryId);
+      return c?.subs?.find(s => s.id === t.subId)?.pos || c?.pos;
+    }
+    function fixGuess(g) {
+      if (!g) return null;
+      const [c, s] = findSub(g.subId);
+      return isOn(c) && isOn(s) ? { categoryId: c.id, subId: s.id } : null;
+    }
+    function billArchived(b) {
+      const [c, s] = findSub(b.subId);
+      return [state.accounts.find(a => a.id === b.accountId), c, s].some(x => x && !isOn(x));
+    }
+    function usage(sid) { return [...state.transactions, ...state.bills].filter(x => x.subId === sid).length; }
+    function relink(from, catId, to) {
+      [...state.transactions, ...state.bills].forEach(x => { if (x.subId === from) { x.categoryId = catId; x.subId = to; } });
+    }
+    function commit() { persistState(true); render(); openManage(); }
+    function moveSub(sid, catId, keep) {
+      const [from, s] = findSub(sid);
+      const to = state.categories.find(c => c.id === catId);
+      if (!s || !to || to === from || to.type !== from.type) return;
+      from.subs = from.subs.filter(x => x !== s);
+      if (!keep) delete s.pos;
+      delete s.sortOrder;
+      (to.subs = to.subs || []).push(s);
+      relink(sid, to.id, sid);
+      commit();
+    }
+    function mergeSub(sid, target) {
+      const [from, s] = findSub(sid);
+      const [to, t] = findSub(target);
+      if (!s || !t || s === t || from.type !== to.type) return;
+      if (sid === 'sub_exp_spaylater') { showToast('Sub ini dipakai skor cicilan, tidak bisa digabung', 'error'); return openManage(); }
+      if (!confirm(`Gabungkan "${s.name}" ke "${t.name}"? ${usage(sid)} transaksi/tagihan dipindahkan dan "${s.name}" dihapus.`)) return openManage();
+      relink(sid, to.id, target);
+      from.subs = from.subs.filter(x => x !== s);
+      commit();
+    }
+    function delSub(sid) {
+      const [c, s] = findSub(sid);
+      if (!s) return;
+      if (sid === 'sub_exp_spaylater' || usage(sid)) {
+        showToast(sid === 'sub_exp_spaylater' ? 'Sub ini dipakai skor cicilan' : 'Masih ada transaksi: pilih "Gabung ke..." dulu', 'error');
+        mg.type = c.type; mg.sort = false;
+        return openManage('cat');
+      }
+      if (!confirm(`Hapus sub "${s.name}"?`)) return;
+      c.subs = c.subs.filter(x => x !== s);
+      closeModal(); persistState(true); render();
+    }
+    function delCat(id) {
+      const c = state.categories.find(x => x.id === id);
+      const used = [...state.transactions, ...state.bills].some(x => x.categoryId === id);
+      if (!c || id === 'cat_penghasilan_riil' || c.subs?.length || used) {
+        return showToast('Tidak bisa dihapus: masih ada isi atau dipakai laporan. Arsipkan saja lewat Kelola.', 'error');
+      }
+      if (!confirm(`Hapus kategori "${c.name}"?`)) return;
+      state.categories = state.categories.filter(x => x !== c);
+      closeModal(); persistState(true); render();
+    }
+
+    function toggleAcc(a) {
+      if (isOn(a)) {
+        if (actAcc().length <= 1) { showToast('Minimal satu rekening aktif', 'error'); return false; }
+        const bal = getAccountBalance(a.id);
+        if (bal !== 0 && !confirm(`Saldo ${a.name} belum Rp0 (Rp ${formatThousands(bal)}). Jika diarsipkan, saldonya tidak dihitung di total. Lanjutkan?`)) return false;
+      }
+      a.isActive = !isOn(a);
+      return true;
+    }
+    function delAcc(id) {
+      const a = state.accounts.find(x => x.id === id);
+      if (!a) return;
+      const used = state.transactions.some(t => [t.accountId, t.fromAccountId, t.toAccountId].includes(id))
+        || state.bills.some(b => b.accountId === id) || state.goals.some(g => g.linkedAccountId === id);
+      if (used) return showToast('Masih dipakai transaksi, tagihan, atau target. Arsipkan saja.', 'error');
+      if (isOn(a) && actAcc().length <= 1) return showToast('Minimal satu rekening aktif', 'error');
+      if (a.isSavingsAccount && state.accounts.filter(x => x.isSavingsAccount).length <= 1) return showToast('Harus ada satu rekening tabungan', 'error');
+      if (!confirm(`Hapus permanen rekening "${a.name}"?`)) return;
+      state.accounts = state.accounts.filter(x => x !== a);
+      commit();
+    }
+
+    let mg = { tab: 'cat', type: 'expense', sort: false, keep: true };
+    function openManage(tab) {
+      if (tab) mg.tab = tab;
+      const top = document.getElementById('mg-body')?.scrollTop || 0;
+      const btn = (a, label, on) => `<button type="button" data-mg="${a}" class="px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 ${on ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-700'}">${label}</button>`;
+      const arrows = (k, id) => btn(`up|${k}|${id}`, '▲') + btn(`down|${k}|${id}`, '▼');
+      const arch = (k, x) => btn(`arch|${k}|${x.id}`, isOn(x) ? 'Arsipkan' : 'Aktifkan');
+      const sel = (key, first, opts, val) => `<select data-mgc="${key}" class="min-w-0 flex-1 bg-slate-100 rounded-lg px-1.5 py-1 text-[11px]">${first === null ? '' : `<option value="">${first}</option>`}${opts.map(([v, l]) => `<option value="${v}" ${v === val ? 'selected' : ''}>${escapeHtml(l)}</option>`).join('')}</select>`;
+      const pos = Object.entries(POS_META).map(([v, m]) => [v, m.label]);
+      const head = (x, right) => `<div class="flex items-center gap-1.5"><span class="flex-1 truncate text-xs font-extrabold ${isOn(x) ? '' : 'text-slate-400'}">${escapeHtml(x.name)}${isOn(x) ? '' : ' (arsip)'}</span>${right}</div>`;
+      let body;
+      if (mg.tab === 'acc') {
+        const row = a => `<div class="p-2.5 rounded-xl border border-slate-200">${head(a, `<span class="text-[11px] font-bold">${formatRp(getAccountBalance(a.id))}</span>${mg.sort ? arrows('acc', a.id) : arch('acc', a) + btn(`del|acc|${a.id}`, 'Hapus')}`)}</div>`;
+        const off = state.accounts.filter(a => !isOn(a));
+        body = actAcc().map(row).join('') + (off.length ? `<p class="text-[11px] font-bold text-slate-500 pt-2">Diarsipkan</p>${off.map(row).join('')}` : '');
+      } else {
+        const cats = state.categories.filter(c => c.type === mg.type);
+        const all = cats.flatMap(c => (c.subs || []).map(s => [s.id, `${c.name} › ${s.name}`]));
+        body = `<div class="flex gap-2">${btn('type|expense', 'Pengeluaran', mg.type === 'expense')}${btn('type|income', 'Pemasukan', mg.type === 'income')}</div>
+          <label class="flex gap-2 text-[11px] text-slate-600"><input type="checkbox" data-mgc="keep" ${mg.keep ? 'checked' : ''}> Pertahankan override saat pindah</label>` +
+          cats.map(c => `<div class="p-2.5 rounded-2xl border border-slate-200 space-y-2">
+            ${head(c, mg.sort ? arrows('cat', c.id) : (c.type === 'expense' ? sel(`pos|cat|${c.id}`, null, pos, c.pos) : '') + arch('cat', c))}
+            ${(c.subs || []).map(s => `<div class="pl-3 border-l-2 border-slate-200 space-y-1">
+              ${head(s, mg.sort ? arrows('sub', s.id) : arch('sub', s) + btn(`del|sub|${s.id}`, 'Hapus'))}
+              ${mg.sort ? '' : `<div class="flex gap-1">${c.type === 'expense' ? sel(`pos|sub|${s.id}`, 'Ikut Induk', pos, s.pos) : ''}${sel(`move|${s.id}`, 'Pindah ke...', cats.filter(x => x !== c).map(x => [x.id, x.name]))}${sel(`merge|${s.id}`, 'Gabung ke...', all.filter(([v]) => v !== s.id))}</div>`}
+            </div>`).join('')}
+          </div>`).join('');
+      }
+      openModal(`<div class="p-4 space-y-2 border-b border-slate-100">
+          <div class="flex justify-between items-center"><h3 class="text-sm font-extrabold">Kelola</h3><button type="button" data-close-modal class="text-xs font-bold text-slate-500">Tutup</button></div>
+          <div class="flex gap-2">${btn('tab|cat', 'Kategori', mg.tab === 'cat')}${btn('tab|acc', 'Rekening', mg.tab === 'acc')}${btn('sort', mg.sort ? 'Selesai Urutkan' : 'Atur Urutan', mg.sort)}</div>
+        </div><div id="mg-body" class="p-4 space-y-2 overflow-y-auto">${body}</div>`);
+      document.getElementById('mg-body').scrollTop = top;
+    }
+
+    document.addEventListener('click', e => {
+      const open = e.target.closest('[data-open-manage]');
+      if (open) { mg.sort = false; if (open.dataset.openManage === 'cat') mg.type = ui.catTabType; return openManage(open.dataset.openManage); }
+      const el = e.target.closest('[data-mg]');
+      if (!el) return;
+      const [act, kind, id] = el.dataset.mg.split('|');
+      if (act === 'tab') return openManage(kind);
+      if (act === 'type') { mg.type = kind; return openManage(); }
+      if (act === 'sort') { mg.sort = !mg.sort; return openManage(); }
+      if (act === 'del') return kind === 'acc' ? delAcc(id) : delSub(id);
+      const list = kind === 'acc' ? state.accounts : kind === 'cat' ? state.categories : findSub(id)[0]?.subs;
+      const item = list?.find(x => x.id === id);
+      if (!item) return;
+      if (act === 'arch') {
+        if (kind === 'acc') { if (!toggleAcc(item)) return; }
+        else item.isActive = !isOn(item);
+        if (!item.isActive && state.bills.some(billArchived)) showToast('Ada tagihan yang memakai item arsip, mohon dicek', 'error');
+      } else {
+        const dir = act === 'up' ? -1 : 1;
+        const i = list.indexOf(item);
+        let j = i + dir;
+        while (list[j] && (list[j].type !== item.type || (kind === 'acc' && isOn(list[j]) !== isOn(item)))) j += dir;
+        if (!list[j]) return;
+        [list[i], list[j]] = [list[j], list[i]];
+        list.forEach((x, k) => { x.sortOrder = k; });
+      }
+      commit();
+    });
+    document.addEventListener('change', e => {
+      const el = e.target.closest('[data-mgc]');
+      if (!el) return;
+      const [act, a, b] = el.dataset.mgc.split('|');
+      if (act === 'keep') { mg.keep = el.checked; return; }
+      if (act === 'move' && el.value) return moveSub(a, el.value, mg.keep);
+      if (act === 'merge' && el.value) return mergeSub(a, el.value);
+      if (act === 'pos') {
+        const item = a === 'cat' ? state.categories.find(c => c.id === b) : findSub(b)[1];
+        if (!item) return;
+        if (el.value) item.pos = el.value; else delete item.pos;
+        commit();
+      }
+    });
 
     // =========================================================================
     // H. UI HELPERS (TOAST, MODAL, SIDEBAR)
@@ -1900,7 +2084,6 @@
                 <div class="flex items-center gap-1.5">
                   <span class="text-xs font-extrabold text-slate-900 truncate">${escapeHtml(fromName)} → ${escapeHtml(toName)}</span>
                   ${linkedGoal ? `<span class="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-teal-50 text-teal-700 shrink-0">Goal</span>` : ''}
-                  ${tx.photo ? `<i data-lucide="image" class="w-3 h-3 text-slate-400 shrink-0"></i>` : ''}
                 </div>
                 <div class="text-[10px] text-slate-500 truncate">${formatDateDayMonth(tx.date)}${tx.note ? ` • ${escapeHtml(tx.note)}` : ''}</div>
               </div>
@@ -1928,7 +2111,6 @@
               <div class="flex items-center gap-1.5">
                 <span class="text-xs font-extrabold text-slate-900 truncate">${escapeHtml(info.subName)}</span>
                 ${tx.recurring ? `<i data-lucide="repeat" class="w-3 h-3 text-emerald-600 shrink-0"></i>` : ''}
-                ${tx.photo ? `<i data-lucide="image" class="w-3 h-3 text-slate-400 shrink-0"></i>` : ''}
                 ${tx.checked === false ? `<span class="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 shrink-0">Belum cek</span>` : ''}
               </div>
               <div class="text-[10px] text-slate-500 truncate">${escapeHtml(accName)} • ${formatDateDayMonth(tx.date)}${tx.note ? ` • ${escapeHtml(tx.note)}` : ''}</div>
@@ -2138,8 +2320,9 @@
               <i data-lucide="plus" class="w-3.5 h-3.5"></i> Rekening
             </button>
           </div>
+          <button type="button" data-open-manage="acc" class="text-[11px] font-bold text-emerald-700">Urutkan / Arsipkan rekening</button>
           <div class="grid grid-cols-2 gap-2.5">
-            ${state.accounts.map(acc => {
+            ${actAcc().map(acc => {
               const bal = getAccountBalance(acc.id);
               const badgeTxt = acc.isSavingsAccount ? 'Tabungan' : (acc.includeInDailyAllowance ? 'Harian' : 'Simpanan');
               const badgeCls = acc.isSavingsAccount ? 'bg-teal-100 text-teal-700' : (acc.includeInDailyAllowance ? 'bg-emerald-100 text-emerald-700' : 'bg-purple-100 text-purple-700');
@@ -2385,6 +2568,7 @@
               <h2 class="text-sm font-extrabold text-slate-900">Kategori & Subkategori</h2>
               <p class="text-[10px] text-slate-500">Ketuk pensil untuk ubah pos, nama, atau ikon</p>
             </div>
+            <button type="button" data-open-manage="cat" class="px-3 py-1.5 rounded-xl bg-slate-100 text-xs font-extrabold">Kelola</button>
             <button type="button" id="btn-add-cat" class="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold flex items-center gap-1"><i data-lucide="plus" class="w-3.5 h-3.5"></i> Induk</button>
           </div>
           <div class="grid grid-cols-2 bg-slate-100 p-1 rounded-2xl">
@@ -2420,7 +2604,7 @@
                       <div class="tree-leaf flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-50 border border-slate-200/70">
                         <div class="flex items-center gap-2 min-w-0">
                           <div class="w-7 h-7 rounded-lg text-white flex items-center justify-center shrink-0" style="background-color:${cat.color}"><i data-lucide="${sub.icon || cat.icon}" class="w-3.5 h-3.5"></i></div>
-                          <span class="text-xs font-bold text-slate-800 truncate">${escapeHtml(sub.name)}</span>
+                          <span class="text-xs font-bold text-slate-800 truncate">${escapeHtml(sub.name)}${sub.pos && cat.type === 'expense' ? ` • ${POS_META[sub.pos].label}` : ''}${isOn(sub) && isOn(cat) ? '' : ' (arsip)'}</span>
                         </div>
                         <button type="button" data-edit-sub="${cat.id}::${sub.id}" class="w-7 h-7 rounded-lg bg-white border border-slate-200 text-slate-600 flex items-center justify-center shrink-0"><i data-lucide="pencil" class="w-3.5 h-3.5"></i></button>
                       </div>`).join('')}
@@ -2861,14 +3045,14 @@
     }
 
     function openEntryModal(mode = 'expense', txToEdit = null, preset = null) {
-      const opAcc = state.accounts.find(a => a.includeInDailyAllowance) || state.accounts[0];
-      const savAcc = getSavingsAccount() || state.accounts[1] || state.accounts[0];
+      const opAcc = actAcc().find(a => a.includeInDailyAllowance) || actAcc()[0];
+      const savAcc = getSavingsAccount() || actAcc()[1] || actAcc()[0];
       if (txToEdit) {
         entryForm = {
           editingId: txToEdit.id,
           type: txToEdit.type,
           amountStr: formatThousands(txToEdit.amount),
-          categoryId: txToEdit.categoryId || state.categories.find(c => c.type === txToEdit.type)?.id || '',
+          categoryId: txToEdit.categoryId || selCats(txToEdit.type)[0]?.id || '',
           subId: txToEdit.subId || '',
           accountId: txToEdit.accountId || opAcc?.id || '',
           fromAccountId: txToEdit.fromAccountId || opAcc?.id || '',
@@ -2882,7 +3066,7 @@
           photo: txToEdit.photo || null
         };
       } else {
-        const c = state.categories.find(x => x.type === mode);
+        const c = selCats(mode)[0];
         const fromId = preset?.fromAccountId || opAcc?.id || '';
         const toId = preset?.toAccountId || savAcc?.id || '';
         entryForm = {
@@ -2917,7 +3101,7 @@
     function renderEntryModal(opts = {}) {
       const isEdit = !!entryForm.editingId;
       const isExp = entryForm.type === 'expense', isInc = entryForm.type === 'income', isTrf = entryForm.type === 'transfer';
-      const cats = state.categories.filter(c => c.type === entryForm.type);
+      const cats = selCats(entryForm.type, entryForm.categoryId, entryForm.subId);
       const saveAcc = getSavingsAccount();
 
       openModal(`
@@ -2979,13 +3163,13 @@
                   <div>
                     <label class="text-[10px] font-bold text-slate-500">Dari Rekening</label>
                     <select id="entry-from-acc" class="w-full mt-1 px-2.5 py-2.5 rounded-xl bg-slate-100 text-xs font-bold outline-none">
-                      ${state.accounts.map(a => `<option value="${a.id}" ${a.id === entryForm.fromAccountId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+                      ${actAcc(entryForm.fromAccountId).map(a => `<option value="${a.id}" ${a.id === entryForm.fromAccountId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
                     </select>
                   </div>
                   <div>
                     <label class="text-[10px] font-bold text-slate-500">Ke Rekening</label>
                     <select id="entry-to-acc" class="w-full mt-1 px-2.5 py-2.5 rounded-xl bg-slate-100 text-xs font-bold outline-none">
-                      ${state.accounts.map(a => `<option value="${a.id}" ${a.id === entryForm.toAccountId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+                      ${actAcc(entryForm.toAccountId).map(a => `<option value="${a.id}" ${a.id === entryForm.toAccountId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
                     </select>
                   </div>
                 </div>
@@ -3006,7 +3190,7 @@
               <div class="space-y-1.5">
                 <label class="text-[10px] font-bold text-slate-500">${isExp ? 'Sumber Dana (Rekening)' : 'Masuk ke Rekening'}</label>
                 <div class="grid grid-cols-2 gap-2">
-                  ${state.accounts.map(a => {
+                  ${actAcc(entryForm.accountId).map(a => {
                     const sel = a.id === entryForm.accountId;
                     return `
                       <button type="button" data-pick-acc="${a.id}" class="entry-acc-btn p-2.5 rounded-2xl border text-left flex items-center gap-2 transition ${sel ? 'border-emerald-600 bg-emerald-50/70 ring-1 ring-emerald-600' : 'border-slate-200 bg-white'}">
@@ -3079,23 +3263,6 @@
               </div>
             </div>
 
-            <!-- Lampiran Foto Struk (Opsional, dikompres otomatis) -->
-            <div class="space-y-2">
-              <div class="flex items-center justify-between">
-                <label class="text-[10px] font-bold text-slate-500">Lampiran Foto Struk (Opsional)</label>
-                ${entryForm.photo ? `<button type="button" id="btn-remove-photo" class="text-[10px] font-bold text-rose-600">Hapus Foto</button>` : ''}
-              </div>
-              ${entryForm.photo ? `
-                <div class="rounded-2xl overflow-hidden border border-slate-200 bg-slate-100">
-                  <img id="entry-photo-preview" src="${entryForm.photo}" alt="Struk" class="w-full max-h-40 object-contain" />
-                </div>
-              ` : ''}
-              <label class="w-full py-2.5 rounded-xl border border-dashed border-slate-300 hover:border-emerald-400 text-[11px] font-bold text-slate-600 flex items-center justify-center gap-1.5 cursor-pointer transition">
-                <i data-lucide="camera" class="w-3.5 h-3.5"></i>
-                <span>${entryForm.photo ? 'Ganti Foto Struk' : 'Lampirkan Foto Struk'}</span>
-                <input id="entry-photo-inp" type="file" accept="image/*" class="hidden" />
-              </label>
-            </div>
           </div>
 
           <div class="p-4 border-t border-slate-100 bg-white space-y-2 shrink-0">
@@ -3151,35 +3318,6 @@
       document.getElementById('entry-toggle-recurring')?.addEventListener('click', () => {
         entryForm.recurring = !entryForm.recurring;
         document.getElementById('pill-recurring')?.classList.toggle('active', entryForm.recurring);
-      });
-      document.getElementById('btn-remove-photo')?.addEventListener('click', () => {
-        entryForm.photo = null;
-        renderEntryModal();
-      });
-      document.getElementById('entry-photo-inp')?.addEventListener('change', (e) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-          const img = new Image();
-          img.onload = () => {
-            try {
-              const maxW = 640;
-              const scale = img.width > maxW ? maxW / img.width : 1;
-              const cv = document.createElement('canvas');
-              cv.width = Math.round(img.width * scale);
-              cv.height = Math.round(img.height * scale);
-              cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
-              entryForm.photo = cv.toDataURL('image/jpeg', 0.65);
-              renderEntryModal();
-            } catch {
-              showToast('Gagal memproses foto struk', 'error');
-            }
-          };
-          img.onerror = () => showToast('File gambar tidak valid', 'error');
-          img.src = ev.target.result;
-        };
-        reader.readAsDataURL(file);
       });
 
       if (isTrf) updateTransferWithdrawWarningInPlace();
@@ -3312,7 +3450,7 @@
             <label class="text-[10px] font-bold text-slate-500">Tautkan ke Rekening</label>
             <select id="g-acc" class="w-full mt-1 px-3 py-2 rounded-xl bg-slate-100 text-xs font-bold">
               <option value="">Tidak ada rekening khusus</option>
-              ${state.accounts.map(a => `<option value="${a.id}" ${(g ? g.linkedAccountId : defaultSav?.id) === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+              ${actAcc(g?.linkedAccountId).map(a => `<option value="${a.id}" ${(g ? g.linkedAccountId : defaultSav?.id) === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
             </select>
           </div>
           <div><label class="text-[10px] font-bold text-slate-500">Tenggat Waktu (Opsional)</label><input id="g-date" type="date" value="${g?.deadline || ''}" class="w-full mt-1 px-3 py-2 rounded-xl bg-slate-100 text-xs font-bold" /></div>
@@ -3426,7 +3564,7 @@
             <label class="flex items-center justify-between p-3 rounded-2xl bg-slate-50 border border-slate-200 cursor-pointer"><span class="text-xs font-bold">Hitung dalam Jatah Harian</span><input id="acc-daily-chk" type="checkbox" ${acc ? (acc.includeInDailyAllowance ? 'checked' : '') : 'checked'} class="w-4 h-4 accent-emerald-600" /></label>
             <label class="flex items-center justify-between p-3 rounded-2xl bg-teal-50 border border-teal-200 cursor-pointer"><span class="text-xs font-bold text-teal-900">Rekening Tabungan (Tautkan ke Goal)</span><input id="acc-sav-chk" type="checkbox" ${acc?.isSavingsAccount ? 'checked' : ''} class="w-4 h-4 accent-teal-600" /></label>
           </div>
-          ${acc ? `<button type="button" id="btn-del-acc" class="w-full py-2 rounded-xl bg-rose-50 text-rose-600 text-xs font-bold">Hapus Rekening${refCount > 0 ? ` (${refCount} transaksi)` : ''}</button>` : ''}
+          ${acc ? `<button type="button" id="btn-arch-acc" class="w-full py-2 rounded-xl bg-amber-50 text-amber-800 text-xs font-bold">${isOn(acc) ? 'Arsipkan Rekening' : 'Aktifkan Rekening'}</button>` : ''}
           <div class="grid grid-cols-2 gap-2"><button type="button" data-close-modal class="py-2.5 rounded-xl bg-slate-100 text-xs font-bold">Batal</button><button type="button" id="btn-save-acc" class="py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold">Simpan</button></div>
         </div>`);
 
@@ -3443,10 +3581,9 @@
         document.querySelectorAll('[data-acc-col]').forEach(x => x.classList.remove('ring-2', 'ring-offset-2', 'ring-slate-900'));
         b.classList.add('ring-2', 'ring-offset-2', 'ring-slate-900');
       }));
-      document.getElementById('btn-del-acc')?.addEventListener('click', () => {
-        if (state.accounts.length <= 1) { showToast('Minimal tersisa 1 rekening', 'error'); return; }
-        state.accounts = state.accounts.filter(a => a.id !== acc.id);
-        closeModal(); persistState(true); render(); showToast('Rekening dihapus');
+      document.getElementById('btn-arch-acc')?.addEventListener('click', () => {
+        if (!toggleAcc(acc)) return;
+        closeModal(); persistState(true); render(); showToast(isOn(acc) ? 'Rekening diaktifkan' : 'Rekening diarsipkan');
       });
       document.getElementById('btn-save-acc')?.addEventListener('click', () => {
         const name = document.getElementById('acc-name-inp').value.trim();
@@ -3660,7 +3797,7 @@
               <div class="space-y-2">
                 ${bs.items.map(({ bill, st }) => {
                   const info = findSubInfo(bill.subId, bill.categoryId);
-                  const accName = state.accounts.find(a => a.id === bill.accountId)?.name || 'Rekening';
+                  const accName = (state.accounts.find(a => a.id === bill.accountId)?.name || 'Rekening') + (billArchived(bill) ? ' ⚠ pakai item arsip' : '');
                   return `
                     <div class="p-3 rounded-2xl border ${st.isPaid ? 'bg-emerald-50/40 border-emerald-200' : 'bg-slate-50 border-slate-200'} flex items-center justify-between gap-2">
                       <div class="flex items-center gap-2.5 min-w-0 flex-1">
@@ -3696,8 +3833,8 @@
     function openBillEditModal(billId = null, fromManager = false) {
       billsReturnToManager = fromManager;
       const b = billId ? state.bills.find(x => x.id === billId) : null;
-      const defAcc = state.accounts.find(a => a.includeInDailyAllowance)?.id || state.accounts[0]?.id || '';
-      const defCat = state.categories.find(c => c.id === 'cat_tagihan') || state.categories.find(c => c.type === 'expense');
+      const defAcc = actAcc().find(a => a.includeInDailyAllowance)?.id || actAcc()[0]?.id || '';
+      const defCat = selCats('expense').find(c => c.id === 'cat_tagihan') || selCats('expense')[0];
       const selCat = b?.categoryId || defCat?.id || '';
       const selSub = b?.subId || defCat?.subs?.[0]?.id || '';
       const selAcc = b && state.accounts.some(a => a.id === b.accountId) ? b.accountId : defAcc;
@@ -3735,7 +3872,7 @@
           <div>
             <label class="text-[10px] font-bold text-slate-500">Rekening Pembayaran Default</label>
             <select id="bill-acc" class="w-full mt-1 px-3 py-2.5 rounded-xl bg-slate-100 text-xs font-bold outline-none">
-              ${state.accounts.map(a => `<option value="${a.id}" ${a.id === selAcc ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+              ${actAcc(selAcc).map(a => `<option value="${a.id}" ${a.id === selAcc ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
             </select>
           </div>
 
@@ -3827,9 +3964,9 @@
         return;
       }
 
-      const defAcc = state.accounts.some(a => a.id === b.accountId)
+      const defAcc = actAcc().some(a => a.id === b.accountId)
         ? b.accountId
-        : (state.accounts.find(a => a.includeInDailyAllowance)?.id || state.accounts[0]?.id || '');
+        : (actAcc().find(a => a.includeInDailyAllowance)?.id || actAcc()[0]?.id || '');
       let recordTx = true;
       let updateDefaultAmt = (Number(b.amount) || 0) === 0;
 
@@ -3856,7 +3993,7 @@
             <div>
               <label class="text-[10px] font-bold text-slate-500">Dari Rekening</label>
               <select id="pay-acc" class="w-full mt-1 px-2.5 py-2 rounded-xl bg-slate-100 text-xs font-bold">
-                ${state.accounts.map(a => `<option value="${a.id}" ${a.id === defAcc ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+                ${actAcc(defAcc).map(a => `<option value="${a.id}" ${a.id === defAcc ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
               </select>
             </div>
           </div>
@@ -3943,12 +4080,12 @@
     let bulkDefaultAccountId = '';
 
     function createBulkRow(overrides = {}) {
-      const opAcc = state.accounts.find(a => a.includeInDailyAllowance)?.id || state.accounts[0]?.id || '';
-      const savAcc = getSavingsAccount()?.id || state.accounts[1]?.id || opAcc;
+      const opAcc = actAcc().find(a => a.includeInDailyAllowance)?.id || actAcc()[0]?.id || '';
+      const savAcc = getSavingsAccount()?.id || actAcc()[1]?.id || opAcc;
       const type = overrides.type || 'expense';
-      const defCat = state.categories.find(c => c.type === (type === 'transfer' ? 'expense' : type));
+      const defCat = selCats((type === 'transfer' ? 'expense' : type))[0];
       const fromAccountId = overrides.fromAccountId || bulkDefaultAccountId || opAcc;
-      const toAccountId = overrides.toAccountId || (savAcc === fromAccountId ? (state.accounts.find(a => a.id !== fromAccountId)?.id || opAcc) : savAcc);
+      const toAccountId = overrides.toAccountId || (savAcc === fromAccountId ? (actAcc().find(a => a.id !== fromAccountId)?.id || opAcc) : savAcc);
       return {
         rid: `br_${bulkSeq++}`,
         type,
@@ -4031,7 +4168,7 @@
 
         const rowType = isIncome ? 'income' : 'expense';
         const guess = guessCategorySubFromNote(note, rowType);
-        const validGuess = guess && state.categories.some(c => c.id === guess.categoryId) ? guess : null;
+        const validGuess = fixGuess(guess);
         rows.push(createBulkRow({
           type: rowType,
           amountStr: formatThousands(amt),
@@ -4097,10 +4234,10 @@
             ${isTrf ? `
               <div class="grid grid-cols-2 gap-1.5">
                 <select data-bulk-field="fromAccountId" data-bulk-rid="${row.rid}" class="px-2 py-2 rounded-xl bg-white border border-slate-200 text-[11px] font-bold outline-none">
-                  ${state.accounts.map(a => `<option value="${a.id}" ${a.id === row.fromAccountId ? 'selected' : ''}>Dari: ${escapeHtml(a.name)}</option>`).join('')}
+                  ${actAcc(row.fromAccountId).map(a => `<option value="${a.id}" ${a.id === row.fromAccountId ? 'selected' : ''}>Dari: ${escapeHtml(a.name)}</option>`).join('')}
                 </select>
                 <select data-bulk-field="toAccountId" data-bulk-rid="${row.rid}" class="px-2 py-2 rounded-xl bg-white border border-slate-200 text-[11px] font-bold outline-none">
-                  ${state.accounts.map(a => `<option value="${a.id}" ${a.id === row.toAccountId ? 'selected' : ''}>Ke: ${escapeHtml(a.name)}</option>`).join('')}
+                  ${actAcc(row.toAccountId).map(a => `<option value="${a.id}" ${a.id === row.toAccountId ? 'selected' : ''}>Ke: ${escapeHtml(a.name)}</option>`).join('')}
                 </select>
               </div>
               <select data-bulk-field="goalId" data-bulk-rid="${row.rid}" class="w-full px-2 py-1.5 rounded-xl bg-teal-50 border border-teal-200 text-teal-900 text-[11px] font-bold outline-none">
@@ -4113,7 +4250,7 @@
                   ${buildCategorySubOptionsHtml(row.type, row.categoryId, row.subId)}
                 </select>
                 <select data-bulk-field="accountId" data-bulk-rid="${row.rid}" class="col-span-2 px-2 py-2 rounded-xl bg-white border border-slate-200 text-[11px] font-bold outline-none">
-                  ${state.accounts.map(a => `<option value="${a.id}" ${a.id === row.accountId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+                  ${actAcc(row.accountId).map(a => `<option value="${a.id}" ${a.id === row.accountId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
                 </select>
               </div>
             `}
@@ -4130,7 +4267,7 @@
 
     function openBulkEntryModal(defaultType = 'expense') {
       bulkDefaultDate = getTodayISO();
-      bulkDefaultAccountId = state.accounts.find(a => a.includeInDailyAllowance)?.id || state.accounts[0]?.id || '';
+      bulkDefaultAccountId = actAcc().find(a => a.includeInDailyAllowance)?.id || actAcc()[0]?.id || '';
       bulkRows = [
         createBulkRow({ type: defaultType }),
         createBulkRow({ type: defaultType }),
@@ -4155,7 +4292,7 @@
             <div class="flex items-center gap-1.5">
               <input id="bulk-def-date" type="date" value="${bulkDefaultDate}" class="flex-1 min-w-0 px-2 py-1.5 rounded-xl bg-slate-100 text-[11px] font-bold outline-none" />
               <select id="bulk-def-acc" class="flex-1 min-w-0 px-2 py-1.5 rounded-xl bg-slate-100 text-[11px] font-bold outline-none">
-                ${state.accounts.map(a => `<option value="${a.id}" ${a.id === bulkDefaultAccountId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+                ${actAcc(bulkDefaultAccountId).map(a => `<option value="${a.id}" ${a.id === bulkDefaultAccountId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
               </select>
               <button type="button" id="btn-bulk-apply-defaults" class="px-2.5 py-1.5 rounded-xl bg-slate-900 text-white text-[10px] font-extrabold shrink-0">Terapkan</button>
             </div>
@@ -4208,7 +4345,7 @@
             if (newType === 'transfer') {
               row.goalId = getAutoGoalForTransfer(row.fromAccountId, row.toAccountId);
             } else {
-              const defCat = state.categories.find(c => c.type === newType);
+              const defCat = selCats(newType)[0];
               row.categoryId = defCat?.id || '';
               row.subId = defCat?.subs?.[0]?.id || '';
             }
@@ -4557,7 +4694,7 @@
       const qDep = t.closest('[data-quick-deposit]');
       if (qDep) {
         const g = state.goals.find(x => x.id === qDep.dataset.quickDeposit);
-        const opAcc = state.accounts.find(a => a.includeInDailyAllowance) || state.accounts[0];
+        const opAcc = actAcc().find(a => a.includeInDailyAllowance) || actAcc()[0];
         const savAcc = state.accounts.find(a => a.id === g?.linkedAccountId) || getSavingsAccount() || opAcc;
         openEntryModal('transfer', null, { fromAccountId: opAcc?.id, toAccountId: savAcc?.id, goalId: g?.id || 'none', note: g ? `Setor ${g.title}` : '' });
         return;
@@ -4604,7 +4741,7 @@
       const modeBtn = t.closest('[data-entry-mode]');
       if (modeBtn) {
         entryForm.type = modeBtn.dataset.entryMode;
-        const c = state.categories.find(x => x.type === entryForm.type);
+        const c = selCats(entryForm.type)[0];
         if (c) { entryForm.categoryId = c.id; entryForm.subId = c.subs?.[0]?.id || ''; }
         if (entryForm.type === 'transfer') entryForm.goalId = getAutoGoalForTransfer(entryForm.fromAccountId, entryForm.toAccountId);
         renderEntryModal(); return;
@@ -4622,7 +4759,8 @@
       if (qSal) {
         const [amt, lbl] = qSal.dataset.quickSal.split('|');
         entryForm.amountStr = formatThousands(Number(amt)); entryForm.note = lbl;
-        entryForm.categoryId = 'cat_penghasilan_riil'; entryForm.subId = 'sub_inc_gaji';
+        const gj = fixGuess({ subId: 'sub_inc_gaji' }), c0 = selCats('income')[0];
+        entryForm.categoryId = gj?.categoryId || c0?.id || ''; entryForm.subId = gj?.subId || c0?.subs?.[0]?.id || '';
         entryForm.autoSplit = !!getSavingsAccount();
         renderEntryModal(); return;
       }
@@ -4654,7 +4792,7 @@
         if (c) openIconPickerModal('Edit Kategori Induk', c.name, c.icon, c.color, { showColor: true, showPos: c.type === 'expense', currentPos: c.pos }, (name, ic, col, pos) => {
           if (!name) return; c.name = name; c.icon = ic; c.color = col; if (c.type === 'expense') c.pos = pos;
           closeModal(); persistState(true); render();
-        }, () => { state.categories = state.categories.filter(x => x.id !== c.id); closeModal(); persistState(true); render(); });
+        }, () => delCat(c.id));
         return;
       }
       const addSub = t.closest('[data-add-sub]');
@@ -4671,14 +4809,14 @@
         const [cId, sId] = edSub.dataset.editSub.split('::');
         const c = state.categories.find(x => x.id === cId);
         const s = c?.subs?.find(x => x.id === sId);
-        if (c && s) openIconPickerModal('Edit Subkategori', s.name, s.icon || c.icon, c.color, { showParent: true, parentList: state.categories.filter(x => x.type === c.type), currentParentId: c.id }, (name, ic, _, __, newP) => {
+        if (c && s) openIconPickerModal('Edit Subkategori', s.name, s.icon || c.icon, c.color, {}, (name, ic, _, __, newP) => {
           if (!name) return; s.name = name; s.icon = ic;
           if (newP && newP !== c.id) {
             const target = state.categories.find(x => x.id === newP);
             if (target) { c.subs = c.subs.filter(x => x.id !== sId); target.subs.push(s); target.expanded = true; state.transactions.forEach(tx => { if (tx.subId === sId) tx.categoryId = newP; }); }
           }
           closeModal(); persistState(true); render();
-        }, () => { c.subs = c.subs.filter(x => x.id !== sId); closeModal(); persistState(true); render(); });
+        }, () => delSub(sId));
         return;
       }
 
