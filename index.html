@@ -371,13 +371,33 @@
       'banknote', 'piggy-bank', 'coins', 'wallet', 'hand-coins', 'badge-dollar-sign', 'percent',
       'trending-up', 'award', 'briefcase', 'graduation-cap', 'handshake', 'shield-check',
       'qr-code', 'sliders-horizontal', 'heart', 'refresh-cw', 'undo-2', 'arrow-left-right',
-      'arrow-up-right', 'arrow-down-left', 'calendar', 'clock'
+      'arrow-up-right', 'arrow-down-left', 'calendar', 'clock',
+      'user', 'user-round', 'users', 'users-round', 'user-plus', 'contact', 'baby', 'smile', 'party-popper', 'cake', 'church', 'hand-helping'
     ];
 
     const CURATED_COLORS = [
       '#059669', '#0d9488', '#0284c7', '#2563eb', '#7c3aed', '#db2777',
-      '#dc2626', '#ea580c', '#d97706', '#4f46e5', '#475569', '#16a34a'
+      '#dc2626', '#ea580c', '#d97706', '#4f46e5', '#475569', '#16a34a',
+      '#047857', '#65a30d', '#ca8a04', '#f59e0b', '#c2410c', '#e11d48', '#be123c', '#c026d3', '#9333ea',
+      '#6d28d9', '#1d4ed8', '#0891b2', '#14b8a6', '#38bdf8', '#f472b6', '#854d0e', '#64748b', '#0f172a'
     ];
+
+    const ACCOUNT_ICONS = ['wallet', 'wallet-cards', 'landmark', 'building-2', 'smartphone', 'credit-card', 'banknote', 'coins',
+      'piggy-bank', 'circle-dollar-sign', 'hand-coins', 'qr-code', 'vault', 'briefcase', 'gem', 'shield-check'];
+
+    function colorRowHtml(attr, sel) {
+      const ring = 'ring-2 ring-offset-2 ring-slate-900';
+      return `<div class="flex flex-wrap gap-2">${CURATED_COLORS.map(c => `<button type="button" ${attr}="${c}" class="w-6 h-6 rounded-full ${c === sel ? ring : ''}" style="background-color:${c}"></button>`).join('')}</div>
+        <label class="flex items-center justify-between text-[11px] font-bold text-slate-500">Warna lain<input type="color" data-custom-col value="${sel}" class="w-12 h-7 rounded-lg cursor-pointer ${CURATED_COLORS.includes(sel) ? '' : ring}" /></label>`;
+    }
+    function bindColorRow(attr, onPick) {
+      const all = document.querySelectorAll(`[${attr}], [data-custom-col]`);
+      all.forEach(el => el.addEventListener(el.type === 'color' ? 'input' : 'click', () => {
+        onPick(el.type === 'color' ? el.value : el.getAttribute(attr));
+        all.forEach(x => x.classList.remove('ring-2', 'ring-offset-2', 'ring-slate-900'));
+        el.classList.add('ring-2', 'ring-offset-2', 'ring-slate-900');
+      }));
+    }
 
     const POS_META = {
       kebutuhan: { label: 'Kebutuhan', badge: 'bg-sky-50 text-sky-700 border-sky-200' },
@@ -915,7 +935,8 @@
             subId: b.subId || fallbackExpCat?.subs?.[0]?.id || '',
             accountId: b.accountId || fallbackAccId,
             note: String(b.note || ''),
-            paidMonths: Array.isArray(b.paidMonths) ? b.paidMonths.filter(m => typeof m === 'string') : []
+            paidMonths: Array.isArray(b.paidMonths) ? b.paidMonths.filter(m => typeof m === 'string') : [],
+            startMonth: b.startMonth || getTodayISO().slice(0, 7)
           }))
         : createDefaultBills(categories, accounts);
 
@@ -1197,8 +1218,11 @@
         .filter(t => t.type === 'expense' && t.date === todayISO)
         .reduce((s, t) => s + Number(t.amount), 0);
 
+      const dailyBase = Math.max(0, Math.floor((saldoOperasional + todayExpense) / remainingDays));
+      const paydayStale = st.paydayMode !== 'monthly' && targetDt <= today;
+
       return {
-        startISO, endISO, targetISO, todayISO, totalDays, remainingDays,
+        dailyBase, paydayStale, startISO, endISO, targetISO, todayISO, totalDays, remainingDays,
         saldoOperasional, saldoTabungan, totalKekayaan, dailyAllowance, todayExpense
       };
     }
@@ -1337,7 +1361,7 @@
         else if (savRate > 0) savPts = Math.round((savRate / 20) * 30);
       }
 
-      const cap = cycle.dailyAllowance + cycle.todayExpense;
+      const cap = cycle.dailyBase;
       const byDay = {};
       ps.txs.filter(t => t.type === 'expense' && t.date <= cycle.todayISO).forEach(t => {
         byDay[t.date] = (byDay[t.date] || 0) + Number(t.amount);
@@ -1382,6 +1406,20 @@
       const diffDays = clampedDue - todayDay;
       const isPaid = Array.isArray(bill.paidMonths) && bill.paidMonths.includes(ym);
       const dueISO = `${ym}-${String(clampedDue).padStart(2, '0')}`;
+
+      // Bulan tertua yang belum dibayar (setelah bulan lunas terakhir, atau sejak tagihan dibuat)
+      const lastPaid = [...(bill.paidMonths || [])].sort().pop();
+      let owed = bill.startMonth || ym;
+      if (lastPaid) {
+        const [py, pm] = lastPaid.split('-').map(Number);
+        owed = toLocalISO(new Date(py, pm, 1)).slice(0, 7);
+      }
+      if (!isPaid && owed < ym) {
+        const [oy, om] = owed.split('-').map(Number);
+        const day = Math.min(Math.max(1, parseInt(bill.dueDay, 10) || 1), new Date(oy, om, 0).getDate());
+        const late = Math.round((new Date(y, m, todayDay) - new Date(oy, om - 1, day)) / 86400000);
+        return { ym: owed, clampedDue: day, dueISO: `${owed}-${String(day).padStart(2, '0')}`, diffDays: -late, isPaid: false, statusType: 'overdue', badgeText: `Lewat ${late} hr`, badgeCls: 'bg-rose-100 text-rose-700' };
+      }
 
       if (isPaid) {
         return { ym, clampedDue, dueISO, diffDays, isPaid: true, statusType: 'paid', badgeText: 'Lunas', badgeCls: 'bg-emerald-100 text-emerald-700' };
@@ -2209,6 +2247,8 @@
             </div>
           </div>
 
+          ${cycle.paydayStale ? '<div class="mt-3 px-3 py-2 rounded-xl bg-amber-500/20 text-amber-200 text-[11px] font-bold">Tanggal gajian sudah tiba atau lewat. Ketuk kartu ini untuk memperbarui supaya jatah harian akurat.</div>' : ''}
+
           <div class="flex flex-wrap items-center gap-1.5 mt-3">
             <span class="text-[10px] font-bold px-2.5 py-1 rounded-full bg-white/10 text-white">Total: ${formatRp(cycle.totalKekayaan)}</span>
             <span class="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-200">Operasional: ${formatRp(cycle.saldoOperasional)}</span>
@@ -2388,7 +2428,7 @@
       const period = getActiveBudgetPeriod();
       const ps = computePeriodStats(period);
       const hs = computeHealthScore();
-      const dailyBase = Math.max(0, Math.floor((cycle.saldoOperasional + cycle.todayExpense) / Math.max(1, cycle.remainingDays)));
+      const dailyBase = cycle.dailyBase;
       const dailyPct = dailyBase > 0 ? Math.round((cycle.todayExpense / dailyBase) * 100) : (cycle.todayExpense > 0 ? 100 : 0);
       const dailyBarPct = Math.min(100, dailyPct);
       const isOver = dailyBase > 0 ? cycle.todayExpense > dailyBase : cycle.todayExpense > 0;
@@ -2656,6 +2696,14 @@
       }).sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
     }
 
+    // Perbarui hasil saja supaya kotak pencarian & posisi kursor tidak tersentuh
+    function refreshTxResults() {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = renderTransaksiPage();
+      ['tx-count', 'tx-totals', 'tx-results'].forEach(id => document.getElementById(id)?.replaceWith(tmp.querySelector('#' + id)));
+      safeIcons();
+    }
+
     function renderTransaksiPage() {
       const f = ui.txFilter;
       const list = getFilteredTransactions();
@@ -2680,7 +2728,7 @@
           <div class="flex items-center justify-between">
             <div class="flex items-center gap-2">
               <button type="button" data-goto="beranda" class="w-8 h-8 rounded-xl bg-slate-100 flex items-center justify-center"><i data-lucide="arrow-left" class="w-4 h-4"></i></button>
-              <div><h2 class="text-sm font-extrabold text-slate-900">Semua Transaksi</h2><p class="text-[10px] text-slate-500">${list.length} dari ${state.transactions.length} catatan</p></div>
+              <div><h2 class="text-sm font-extrabold text-slate-900">Semua Transaksi</h2><p id="tx-count" class="text-[10px] text-slate-500">${list.length} dari ${state.transactions.length} catatan</p></div>
             </div>
             <div class="flex items-center gap-1.5">
               <button type="button" id="btn-open-bulk-tx" title="Input Transaksi Massal" class="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 text-xs font-extrabold flex items-center gap-1"><i data-lucide="layers" class="w-3.5 h-3.5"></i> Massal</button>
@@ -2712,13 +2760,13 @@
                 <input id="flt-max" type="text" inputmode="numeric" value="${escapeHtml(f.maxStr)}" placeholder="Max (100.000)" class="px-2.5 py-2 rounded-xl bg-white border border-slate-200 text-xs font-bold outline-none" />
               </div>
             </div>` : ''}
-          <div class="grid grid-cols-3 gap-1.5 text-center text-[10px]">
+          <div id="tx-totals" class="grid grid-cols-3 gap-1.5 text-center text-[10px]">
             <div class="p-2 rounded-xl bg-emerald-50"><span class="text-emerald-700 block">Masuk</span><strong class="text-emerald-800">${formatRp(totInc)}</strong></div>
             <div class="p-2 rounded-xl bg-rose-50"><span class="text-rose-700 block">Keluar</span><strong class="text-rose-800">${formatRp(totExp)}</strong></div>
             <div class="p-2 rounded-xl bg-slate-100"><span class="text-slate-600 block">Selisih</span><strong class="${totInc - totExp >= 0 ? 'text-emerald-700' : 'text-rose-600'}">${formatRp(totInc - totExp, true)}</strong></div>
           </div>
         </section>
-        <div class="space-y-3">
+        <div id="tx-results" class="space-y-3">
           ${groups.length === 0 ? `<div class="bg-white rounded-3xl border border-slate-200 p-8 text-center text-xs text-slate-500">Tidak ada transaksi yang cocok.</div>` : groups.map(g => `
             <section class="bg-white rounded-3xl border border-slate-200/80 p-3.5 shadow-2xs space-y-1">
               <div class="flex justify-between items-center pb-1.5 border-b border-slate-100 text-[11px]">
@@ -2737,7 +2785,7 @@
       const monthNames = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
       const daysInMonth = new Date(y, m, 0).getDate();
       const firstWk = (new Date(y, m - 1, 1).getDay() + 6) % 7;
-      const dailyCap = cycle.dailyAllowance + cycle.todayExpense;
+      const dailyCap = cycle.dailyBase;
 
       const byDay = {};
       state.transactions.forEach(tx => {
@@ -3559,7 +3607,8 @@
           <div class="flex justify-between items-center border-b border-slate-100 pb-2"><h3 class="text-sm font-extrabold">${acc ? 'Edit Rekening' : 'Tambah Rekening'}</h3><button type="button" data-close-modal class="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center"><i data-lucide="x" class="w-4 h-4"></i></button></div>
           <input id="acc-name-inp" type="text" value="${escapeHtml(acc?.name || '')}" placeholder="Nama rekening" class="w-full px-3 py-2.5 rounded-xl bg-slate-100 text-xs font-bold outline-none" />
           <div><label class="text-[11px] font-bold text-slate-500">Saldo Awal (Rp)</label><input id="acc-bal-inp" type="text" inputmode="numeric" value="${formatThousands(acc?.initialBalance || 0)}" class="w-full mt-1 px-3 py-2.5 rounded-xl bg-slate-100 text-sm font-extrabold outline-none" /></div>
-          <div class="flex flex-wrap gap-2">${CURATED_COLORS.map(c => `<button type="button" data-acc-col="${c}" class="w-6 h-6 rounded-full ${c === selColor ? 'ring-2 ring-offset-2 ring-slate-900' : ''}" style="background-color:${c}"></button>`).join('')}</div>
+          <div class="grid grid-cols-8 gap-1.5">${(ACCOUNT_ICONS.includes(selIcon) ? ACCOUNT_ICONS : [selIcon, ...ACCOUNT_ICONS]).map(ic => `<button type="button" data-acc-ic="${ic}" class="p-2 rounded-lg flex items-center justify-center ${ic === selIcon ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-700'}"><i data-lucide="${ic}" class="w-4 h-4"></i></button>`).join('')}</div>
+          ${colorRowHtml('data-acc-col', selColor)}
           <div class="space-y-2">
             <label class="flex items-center justify-between p-3 rounded-2xl bg-slate-50 border border-slate-200 cursor-pointer"><span class="text-xs font-bold">Hitung dalam Jatah Harian</span><input id="acc-daily-chk" type="checkbox" ${acc ? (acc.includeInDailyAllowance ? 'checked' : '') : 'checked'} class="w-4 h-4 accent-emerald-600" /></label>
             <label class="flex items-center justify-between p-3 rounded-2xl bg-teal-50 border border-teal-200 cursor-pointer"><span class="text-xs font-bold text-teal-900">Rekening Tabungan (Tautkan ke Goal)</span><input id="acc-sav-chk" type="checkbox" ${acc?.isSavingsAccount ? 'checked' : ''} class="w-4 h-4 accent-teal-600" /></label>
@@ -3576,10 +3625,11 @@
           showToast('Jatah harian dimatikan otomatis untuk rekening tabungan', 'info');
         }
       });
-      document.querySelectorAll('[data-acc-col]').forEach(b => b.addEventListener('click', () => {
-        selColor = b.dataset.accCol;
-        document.querySelectorAll('[data-acc-col]').forEach(x => x.classList.remove('ring-2', 'ring-offset-2', 'ring-slate-900'));
-        b.classList.add('ring-2', 'ring-offset-2', 'ring-slate-900');
+      bindColorRow('data-acc-col', c => selColor = c);
+      document.querySelectorAll('[data-acc-ic]').forEach(b => b.addEventListener('click', () => {
+        selIcon = b.dataset.accIc;
+        document.querySelectorAll('[data-acc-ic]').forEach(x => x.className = `p-2 rounded-lg flex items-center justify-center ${x === b ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-700'}`);
+        safeIcons();
       }));
       document.getElementById('btn-arch-acc')?.addEventListener('click', () => {
         if (!toggleAcc(acc)) return;
@@ -3610,7 +3660,7 @@
               ${['kebutuhan', 'keinginan', 'exclude'].map(pk => `<button type="button" data-icm-pos="${pk}" class="py-1.5 rounded-lg text-[10px] font-extrabold ${selPos === pk ? 'bg-slate-900 text-white' : 'text-slate-600'}">${POS_META[pk].label}</button>`).join('')}
             </div>` : ''}
           ${opts.showParent ? `<select id="icm-parent" class="w-full px-3 py-2 rounded-xl bg-slate-100 text-xs font-bold">${opts.parentList.map(p => `<option value="${p.id}" ${p.id === opts.currentParentId ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}</select>` : ''}
-          ${opts.showColor ? `<div class="flex flex-wrap gap-2">${CURATED_COLORS.map(c => `<button type="button" data-icm-col="${c}" class="w-6 h-6 rounded-full ${c === selColor ? 'ring-2 ring-offset-2 ring-slate-900' : ''}" style="background-color:${c}"></button>`).join('')}</div>` : ''}
+          ${opts.showColor ? colorRowHtml('data-icm-col', selColor) : ''}
           <input id="icm-search" type="text" placeholder="Cari ikon (coffee, fuel, wallet...)" class="w-full px-3 py-1.5 rounded-xl bg-slate-100 text-xs outline-none" />
           <div id="icm-grid" class="grid grid-cols-6 gap-1.5 max-h-40 overflow-y-auto p-1.5 bg-slate-50 rounded-xl border border-slate-200">
             ${CURATED_ICONS.map(ic => `<button type="button" data-icm-ic="${ic}" class="p-2 rounded-lg flex items-center justify-center ${ic === selIcon ? 'bg-emerald-600 text-white' : 'bg-white text-slate-700'}"><i data-lucide="${ic}" class="w-4 h-4"></i></button>`).join('')}
@@ -3630,11 +3680,7 @@
         selIcon = b.dataset.icmIc;
         document.querySelectorAll('[data-icm-ic]').forEach(x => x.className = `p-2 rounded-lg flex items-center justify-center ${x.dataset.icmIc === selIcon ? 'bg-emerald-600 text-white' : 'bg-white text-slate-700'}`);
       }));
-      document.querySelectorAll('[data-icm-col]').forEach(b => b.addEventListener('click', () => {
-        selColor = b.dataset.icmCol;
-        document.querySelectorAll('[data-icm-col]').forEach(x => x.classList.remove('ring-2', 'ring-offset-2', 'ring-slate-900'));
-        b.classList.add('ring-2', 'ring-offset-2', 'ring-slate-900');
-      }));
+      bindColorRow('data-icm-col', c => selColor = c);
       document.getElementById('icm-save')?.addEventListener('click', () => onSave(document.getElementById('icm-name').value.trim(), selIcon, selColor, selPos, document.getElementById('icm-parent')?.value));
       document.getElementById('icm-del')?.addEventListener('click', onDelete);
     }
@@ -3707,6 +3753,8 @@
       r.onload = (ev) => {
         try {
           const parsed = JSON.parse(ev.target.result);
+          if (!parsed || !Array.isArray(parsed.transactions)) { showToast('Bukan file cadangan DompetKu, data tidak diubah', 'error'); return; }
+          if (!confirm(`Timpa SEMUA data sekarang (${state.transactions.length} transaksi) dengan isi file ini (${parsed.transactions.length} transaksi)?`)) return;
           state = migrateState(parsed);
           persistState(true);
           closeModal();
@@ -3717,6 +3765,7 @@
         }
       };
       r.readAsText(file);
+      e.target.value = '';
     }
 
     function openBackupModal() {
@@ -3922,7 +3971,7 @@
         if (b) {
           Object.assign(b, { name, amount, dueDay, categoryId: categoryId || b.categoryId, subId: subId || '', accountId, note });
         } else {
-          state.bills.push({ id: `bill_${Date.now()}`, name, amount, dueDay, categoryId: categoryId || '', subId: subId || '', accountId, note, paidMonths: [] });
+          state.bills.push({ id: `bill_${Date.now()}`, name, amount, dueDay, categoryId: categoryId || '', subId: subId || '', accountId, note, paidMonths: [], startMonth: getTodayISO().slice(0, 7) });
         }
         persistState(true);
         render();
@@ -4896,7 +4945,7 @@
         persistState(false);
         return;
       }
-      if (e.target.id === 'tx-search-input') { ui.txFilter.query = e.target.value; render(); document.getElementById('tx-search-input')?.focus(); }
+      if (e.target.id === 'tx-search-input') { ui.txFilter.query = e.target.value; refreshTxResults(); }
       else if (e.target.id === 'flt-min') { e.target.value = formatPlainDigitsLive(e.target.value); ui.txFilter.minStr = e.target.value; }
       else if (e.target.id === 'flt-max') { e.target.value = formatPlainDigitsLive(e.target.value); ui.txFilter.maxStr = e.target.value; }
     });
